@@ -20,6 +20,7 @@ mdlint-ja -f README.md
 - If the fixed content cannot be written back, a warning is printed on standard error and the diagnostics for the unmodified file are reported.
 - Code blocks, inline code, and raw HTML are never modified.
 - Lines on which a rule is turned off by a comment are not modified by that rule. See <doc:DisableComments>.
+- With `--stdin`, no file is written: the fixed text is printed to standard output, and the violations that remain go to standard error. See <doc:StdinOption>.
 
 ## Workflow tips
 

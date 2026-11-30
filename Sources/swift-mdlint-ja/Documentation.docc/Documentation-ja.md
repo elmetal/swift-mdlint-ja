@@ -26,11 +26,12 @@ mdlint-ja Articles
 主なオプションは次のとおりです。
 
 - `--fix` / `-f`: 修正可能な違反に自動修正を適用します。
-- `--format <text|gha>`: 出力フォーマットを指定します。`gha` を選ぶと GitHub Actions 形式になります。
+- `--format <text|gha|json>`: 出力フォーマットを指定します。`gha` を選ぶと GitHub Actions 形式に、`json` を選ぶとほかのツールが読み取るための JSON になります。
 - `--strict`: 違反が検出された場合に終了コード `2` で終了します。
 - `--config <path>`: 使うルール、そのオプション、除外するファイルを指定した JSON ファイルを読み込みます。省略すると、カレントディレクトリから親ディレクトリへ順に探して最初に見つかった `.mdlint.json` を使います。
 - `--no-config`: `.mdlint.json` を探しません。
 - `--politeness-style <auto|desumasu|dearu>`: 敬体・常体の混在チェックで揃える文体を指定します（`auto` は文書内で多い方に合わせます）。設定ファイルの指定より優先されます。
+- `--stdin`: ファイルの代わりに、標準入力から Markdown の本文を読み込みます。`--stdin-filename <path>` で、違反の報告に使うファイル名を指定できます。
 
 存在しないパスを指定するとエラーとして報告します。残りのパスは通常どおり検査し、終了コード `1` で終了します。
 
@@ -139,6 +140,25 @@ HTML コメントを書くと、ファイルの一部だけルールを無効に
 
 違反はファイルパスと行番号を含むメッセージとして出力され、`text` 形式ではルール識別子も表示されます。`--format gha` を使用すると GitHub Actions のワークフローコマンド形式になり、違反が注釈として表示されます。`--fix` を併用した場合はファイルがその場で更新され、修正後も残っている違反だけが報告されます。
 
+`--format json` を使用すると、標準出力には JSON オブジェクトが 1 つだけ出力されます。`diagnostics` キーが違反の配列で、各要素は `file`、`line`、`column`、`rule`、`severity`、`message` を持ちます。自動修正できる違反には、置き換える範囲と置き換え後の文字列を表す `fix` も付きます。違反がない場合も、空の配列を持つオブジェクトを出力します。詳しくは <doc:FormatOption> を参照してください。
+
+## 標準入力
+
+`--stdin` を付けると、ファイルの代わりに標準入力の本文を検査します。エディタの未保存の内容を検査する場合などに使います。
+
+```bash
+mdlint-ja --stdin --stdin-filename docs/guide.md < docs/guide.md
+mdlint-ja --stdin --fix < draft.md > fixed.md
+```
+
+- 違反の報告では、入力を `<stdin>` と表示します。`--stdin-filename` を指定すると、そのファイル名で表示します。指定したファイルは読み書きしません。
+- `--stdin-filename` の名前が設定ファイルの `exclude` に一致する場合は、検査しません。`--fix` を付けていれば、入力をそのまま出力します。
+- `--fix` を付けると、ファイルには書き込まず、修正後の本文全体を標準出力に出力します。修正後も残っている違反は標準エラーに出力します。
+- `--stdin` とパスの併用、`--stdin` のない `--stdin-filename`、`--stdin --fix` と `--format json` の併用は、エラーを表示して終了コード `64` で終了します。
+- 入力が UTF-8 でない場合は、エラーを表示して終了コード `1` で終了します。
+
+詳しくは <doc:StdinOption> を参照してください。
+
 ## Topics
 
 ### English version
@@ -155,3 +175,4 @@ HTML コメントを書くと、ファイルの一部だけルールを無効に
 - <doc:FormatOption>
 - <doc:StrictOption>
 - <doc:ConfigOption>
+- <doc:StdinOption>

@@ -4,7 +4,7 @@ Learn how the command-line interface orchestrates rule loading, lint execution, 
 
 ## Command-line entry point
 
-The executable is defined by the `MDLintCommand` type, which uses `ArgumentParser` to expose the `mdlint-ja` command. The tool accepts Markdown file paths or directories to lint and offers options to apply automatic fixes (`--fix`), select a diagnostic format (`--format text|gha`), enable strict exit codes (`--strict`), point to a JSON configuration file (`--config`) or turn the search for one off (`--no-config`), and choose the preferred politeness style (`--politeness-style auto|desumasu|dearu`).
+The executable is defined by the `MDLintCommand` type, which uses `ArgumentParser` to expose the `mdlint-ja` command. The tool accepts Markdown file paths or directories to lint and offers options to apply automatic fixes (`--fix`), select a diagnostic format (`--format text|gha|json`), enable strict exit codes (`--strict`), point to a JSON configuration file (`--config`) or turn the search for one off (`--no-config`), and choose the preferred politeness style (`--politeness-style auto|desumasu|dearu`).
 
 ## Loading lint rules
 
@@ -19,6 +19,8 @@ If no paths are provided, the current working directory is scanned. Otherwise, e
 ## Running the linter
 
 All collected files are processed by a `Linter` from `MDLintCore`. The linter returns diagnostics and, when `--fix` is enabled, the fixed content. Fixed content is written back to disk whenever it differs from the original text, and the rewritten file is linted again so that only the remaining violations are reported.
+
+With `--stdin`, no inputs are resolved. The command reads one document from standard input and passes it to the same `Linter`, under the name given by `--stdin-filename` or `<stdin>`. A name that matches an `exclude` pattern makes the command skip the linter. With `--fix`, the fixed content goes to standard output instead of to a file, and the diagnostics move to standard error so that standard output holds the text alone.
 
 ## Applying fixes
 
@@ -48,9 +50,10 @@ The rules themselves do not know about the directives. Each rule checks the whol
 
 ## Reporting diagnostics
 
-Diagnostics are sorted for stable output before being printed. Two output formats are supported:
+Diagnostics are sorted for stable output before being printed. Three output formats are supported:
 
 - `text`: a human-readable listing that mirrors common command-line linters.
 - `gha`: a format tailored for GitHub Actions so annotations appear directly in workflow logs.
+- `json`: one JSON object for other programs. Unlike the other two formats, it is written for the run as a whole, also when there is nothing to report, so that the output can always be parsed. Its keys are chosen for the output and are independent of the property names of `Diagnostic`.
 
 When the `--strict` flag is supplied the process exits with status code `2` if any diagnostics were emitted, allowing continuous integration pipelines to fail the build on lint violations. A path that does not exist makes the process exit with status code `1`, with or without `--strict`.

@@ -30,11 +30,12 @@ mdlint-ja Articles
 Key options include:
 
 - `--fix` / `-f`: Apply automatic corrections for fixable violations.
-- `--format <text|gha>`: Select the output format (`gha` emits GitHub Actions–compatible annotations).
+- `--format <text|gha|json>`: Select the output format (`gha` emits GitHub Actions–compatible annotations, `json` one JSON object for other tools).
 - `--strict`: Exit with code `2` when any violation is detected.
 - `--config <path>`: Load a JSON file that chooses the rules, sets their options, and excludes files. Without it, the nearest `.mdlint.json` in the current directory or its parents is used.
 - `--no-config`: Do not look for `.mdlint.json`.
 - `--politeness-style <auto|desumasu|dearu>`: Choose the style that the politeness-style consistency rule enforces (`auto` follows the majority style of each document). It takes precedence over the configuration file.
+- `--stdin`: Read the Markdown text from standard input instead of from files. `--stdin-filename <path>` gives the name to report for it.
 
 A path that does not exist is reported as an error. The remaining paths are still linted, and the command then exits with code `1`.
 
@@ -81,7 +82,9 @@ This line is not checked by the named rule.
 
 ## Output
 
-Diagnostics contain the file path, line number, and a message; the `text` format also shows the rule identifier. When `--format gha` is enabled, the output uses GitHub Actions workflow commands so violations appear as annotations. If `--fix` is provided, files are modified in place and only the violations that remain afterwards are reported.
+Diagnostics contain the file path, line number, and a message; the `text` format also shows the rule identifier. When `--format gha` is enabled, the output uses GitHub Actions workflow commands so violations appear as annotations. With `--format json`, the output is one JSON object that lists the violations with their rule identifiers, severities, and fixes; see <doc:FormatOption>. If `--fix` is provided, files are modified in place and only the violations that remain afterwards are reported.
+
+With `--stdin`, the text comes from standard input, and `--fix` prints the fixed text to standard output instead of writing a file. See <doc:StdinOption>.
 
 ## Topics
 
@@ -99,3 +102,4 @@ Diagnostics contain the file path, line number, and a message; the `text` format
 - <doc:FormatOption>
 - <doc:StrictOption>
 - <doc:ConfigOption>
+- <doc:StdinOption>

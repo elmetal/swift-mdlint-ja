@@ -14,6 +14,7 @@ struct MDLintCommand: ParsableCommand {
   enum OutputFormat: String, CaseIterable, ExpressibleByArgument {
     case text
     case gha
+    case json
 
     /// Accepts the value case-insensitively (`--format GHA`).
     init?(argument: String) {
@@ -21,10 +22,15 @@ struct MDLintCommand: ParsableCommand {
     }
   }
 
-  @Flag(name: [.short, .long], help: "Attempt to fix fixable violations in-place.")
+  @Flag(
+    name: [.short, .long],
+    help: ArgumentHelp(
+      "Attempt to fix fixable violations in-place.",
+      discussion: "With --stdin, the fixed text is printed to standard output instead."))
   var fix: Bool = false
 
-  @Option(name: [.customLong("format")], help: "Output format: text | gha (GitHub Actions).")
+  @Option(
+    name: [.customLong("format")], help: "Output format: text | gha (GitHub Actions) | json.")
   var format: OutputFormat = .text
 
   @Flag(name: [.long], help: "Exit with non-zero status code when violations are found.")
@@ -51,12 +57,41 @@ struct MDLintCommand: ParsableCommand {
   )
   var politenessStyle: JapanesePolitenessStyleConsistencyRule.PreferredStyle?
 
+  @Flag(
+    name: [.customLong("stdin")],
+    help: "Read the Markdown text from standard input instead of from files.")
+  var readsStandardInput: Bool = false
+
+  @Option(
+    name: [.customLong("stdin-filename")],
+    help: ArgumentHelp(
+      "The file name to report for the text from standard input.",
+      discussion:
+        "The name is also matched against the exclude patterns of the configuration file. The file is not read."
+    ))
+  var standardInputFilename: String?
+
   @Argument(help: "Markdown files or directories to lint.")
   var paths: [String] = []
 
   func validate() throws {
     if configurationPath != nil && noConfiguration {
       throw ValidationError("--config and --no-config cannot be used together")
+    }
+    if readsStandardInput {
+      if !paths.isEmpty {
+        throw ValidationError("--stdin cannot be used together with paths")
+      }
+      if standardInputFilename?.isEmpty == true {
+        throw ValidationError("--stdin-filename cannot be empty")
+      }
+      if fix && format == .json {
+        throw ValidationError(
+          "--stdin --fix prints the fixed text to standard output and cannot be used together with --format json"
+        )
+      }
+    } else if standardInputFilename != nil {
+      throw ValidationError("--stdin-filename requires --stdin")
     }
   }
 
@@ -93,6 +128,15 @@ struct MDLintCommand: ParsableCommand {
     }
 
     let linter = Linter(rules: configuration.rules)
+    if readsStandardInput {
+      try lintStandardInput(with: linter, configuration: configuration)
+    } else {
+      try lintFiles(with: linter, configuration: configuration)
+    }
+  }
+
+  /// Lints the files that the arguments name and reports to standard output.
+  private func lintFiles(with linter: Linter, configuration: LintConfiguration) throws {
     let (urls, missingPaths) = resolveTargets(paths: paths, configuration: configuration)
 
     var allDiagnostics: [Diagnostic] = []
@@ -117,20 +161,9 @@ struct MDLintCommand: ParsableCommand {
       allDiagnostics.append(contentsOf: diagnostics)
     }
 
-    if allDiagnostics.isEmpty {
-      // Not everything that was asked for was linted when a path is missing,
-      // so the run cannot claim that there are no violations.
-      if missingPaths.isEmpty {
-        print("✨ No rule violations found.")
-      }
-    } else {
-      for diagnostic in allDiagnostics.sorted(by: Diagnostic.sorter) {
-        switch format {
-        case .text: print(TextDiagnosticFormatStyle().format(diagnostic))
-        case .gha: print(GHADiagnosticFormatStyle().format(diagnostic))
-        }
-      }
-    }
+    // Not everything that was asked for was linted when a path is missing,
+    // so the run cannot claim that there are no violations.
+    try report(allDiagnostics, announcingNoViolations: missingPaths.isEmpty, to: .standardOutput)
 
     // A path that does not exist is most likely a typo. The remaining paths
     // are still linted and reported above, but the run fails so that a
@@ -142,6 +175,84 @@ struct MDLintCommand: ParsableCommand {
     if strict && !allDiagnostics.isEmpty {
       throw ExitCode(2)
     }
+  }
+
+  /// Lints the text from standard input.
+  ///
+  /// Without `--fix` the diagnostics go to standard output, as they do for
+  /// files. With `--fix` standard output carries the fixed text and nothing
+  /// else, so that an editor can replace a buffer with it, and what is left
+  /// to report goes to standard error.
+  private func lintStandardInput(with linter: Linter, configuration: LintConfiguration) throws {
+    guard
+      let content = String(
+        data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8)
+    else {
+      Self.reportError("standard input could not be read as UTF-8")
+      throw ExitCode.failure
+    }
+
+    let fileURL = standardInputFilename.map { URL(fileURLWithPath: $0) } ?? Self.standardInputURL
+    var diagnostics: [Diagnostic] = []
+    var output = content
+
+    // An excluded file stays excluded when an editor or a hook pipes it in:
+    // it is passed through unchanged and reports nothing.
+    let isExcluded = standardInputFilename != nil && configuration.excludes(fileURL)
+    if !isExcluded {
+      let fixed: String?
+      (diagnostics, fixed) = linter.lint(content: content, fileURL: fileURL, applyFixes: fix)
+      if let fixed, fixed != content {
+        output = fixed
+        // As for a file, report what is left after the fixes.
+        diagnostics = linter.lint(content: fixed, fileURL: fileURL, applyFixes: false).0
+      }
+    }
+
+    if fix {
+      FileHandle.standardOutput.write(Data(output.utf8))
+      try report(diagnostics, announcingNoViolations: false, to: .standardError)
+    } else {
+      try report(diagnostics, announcingNoViolations: true, to: .standardOutput)
+    }
+
+    if strict && !diagnostics.isEmpty {
+      throw ExitCode(2)
+    }
+  }
+
+  /// Stands for standard input in diagnostics when `--stdin-filename` is not
+  /// given. Its path reads `<stdin>`.
+  private static let standardInputURL = URL(string: "%3Cstdin%3E")!
+
+  /// Writes the diagnostics in the chosen format.
+  ///
+  /// - Parameters:
+  ///   - diagnostics: The diagnostics to write, in any order.
+  ///   - announcingNoViolations: Whether the `text` and `gha` formats say so
+  ///     when there is nothing to report. The `json` format always writes its
+  ///     object, so that the output can be parsed in every case.
+  ///   - handle: Where to write.
+  private func report(
+    _ diagnostics: [Diagnostic], announcingNoViolations: Bool, to handle: FileHandle
+  ) throws {
+    let sorted = diagnostics.sorted(by: Diagnostic.sorter)
+    var lines: [String]
+
+    switch format {
+    case .json:
+      lines = [try JSONReport(diagnostics: sorted).encoded()]
+    case .text:
+      lines = sorted.map { TextDiagnosticFormatStyle().format($0) }
+    case .gha:
+      lines = sorted.map { GHADiagnosticFormatStyle().format($0) }
+    }
+    if format != .json && sorted.isEmpty && announcingNoViolations {
+      lines = ["✨ No rule violations found."]
+    }
+
+    guard !lines.isEmpty else { return }
+    handle.write(Data((lines.joined(separator: "\n") + "\n").utf8))
   }
 
   /// Collects the Markdown files to lint.
