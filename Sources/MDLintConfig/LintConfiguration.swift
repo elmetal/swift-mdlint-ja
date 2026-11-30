@@ -47,7 +47,21 @@ public struct LintConfiguration {
     return excludePatterns.contains { $0.matches(pathComponents: relativeComponents) }
   }
 
+  /// Returns the components of the standardized path.
+  ///
+  /// On macOS, standardizing removes a leading `/private` (`/var` points to
+  /// `/private/var`) only from a path that exists. A file that does not exist
+  /// yet, such as the name given for text from standard input, is therefore
+  /// standardized through its nearest existing ancestor. Otherwise it would
+  /// not compare equal to the directory that is going to hold it.
   private static func pathComponents(of url: URL) -> [String] {
-    url.standardizedFileURL.path.split(separator: "/").map(String.init)
+    var ancestor = url.standardizedFileURL
+    var missingComponents: [String] = []
+    while ancestor.path != "/", !FileManager.default.fileExists(atPath: ancestor.path) {
+      missingComponents.insert(ancestor.lastPathComponent, at: 0)
+      ancestor = ancestor.deletingLastPathComponent()
+    }
+    return ancestor.standardizedFileURL.path.split(separator: "/").map(String.init)
+      + missingComponents
   }
 }

@@ -24,15 +24,28 @@ mdlint-ja Sample.md
 Key options:
 
 - `--fix` / `-f`: Apply available automatic fixes in place.
-- `--format <text|gha>`: Choose plain text output (default) or GitHub Actions format.
+- `--format <text|gha|json>`: Choose plain text output (default), GitHub Actions format, or JSON for other tools.
 - `--strict`: Exit with a non-zero status code when violations are detected.
 - `--config <path>`: Load a JSON file that chooses the rules, sets their options, and excludes files. Without it, the nearest `.mdlint.json` is used.
 - `--no-config`: Do not look for `.mdlint.json`.
 - `--politeness-style <auto|desumasu|dearu>`: Control how the politeness-style consistency rule resolves conflicts. Overrides the configuration file.
+- `--stdin`: Read the Markdown text from standard input instead of from files. `--stdin-filename <path>` gives the name to report for it.
 
 When no paths are provided the linter scans the current directory recursively for files with the `.md` extension. Hidden files and directories (such as `.build` or `.git`) are skipped while scanning directories. A path that does not exist is reported as an error: the remaining paths are still linted, and the command exits with status code `1`.
 
 Code blocks, inline code, and raw HTML are excluded from both the checks and `--fix`.
+
+### Using the linter from other tools
+
+```bash
+mdlint-ja --format json docs
+mdlint-ja --stdin --stdin-filename docs/guide.md < docs/guide.md
+mdlint-ja --stdin --fix < draft.md > fixed.md
+```
+
+- `--format json` prints one JSON object on standard output. Its `diagnostics` array holds the file, line, column, rule, severity, and message of each violation, and the edit that fixes it under `fix` when there is one. A run without violations prints an empty array. Warnings about the run itself go to standard error.
+- `--stdin` lints the text from standard input and reports it as `<stdin>`, or under the name given by `--stdin-filename`. That file is not read. If the name matches an `exclude` pattern of the configuration file, the input is not linted.
+- `--stdin --fix` writes no file. It prints the fixed text to standard output and the violations that remain to standard error. It cannot be combined with `--format json`.
 
 ### Turning rules off inside a file
 

@@ -169,6 +169,27 @@ struct LintConfigurationTests {
     #expect(!configuration.excludes(URL(fileURLWithPath: "/work/project/vendor/../a.md")))
   }
 
+  /// On macOS the temporary directory is `/var/…`, which the system also
+  /// knows as `/private/var/…`. Standardizing a path drops `/private` only
+  /// when the path exists.
+  @Test(
+    "excludes a file that does not exist yet, whichever name its directory goes by",
+    .enabled(if: FileManager.default.temporaryDirectory.path.hasPrefix("/var/")))
+  func excludesMissingFileUnderPrivateDirectory() throws {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("mdlint-ja-tests-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let configuration = try configuration(["vendor/**"], in: directory.path)
+    let longName = "/private" + directory.path
+
+    #expect(configuration.excludes(URL(fileURLWithPath: longName + "/vendor/new.md")))
+    #expect(configuration.excludes(URL(fileURLWithPath: longName + "/vendor/sub/new.md")))
+    #expect(!configuration.excludes(URL(fileURLWithPath: longName + "/docs/new.md")))
+    #expect(configuration.excludes(URL(fileURLWithPath: directory.path + "/vendor/new.md")))
+  }
+
   @Test("never excludes a path outside its directory")
   func keepsPathsOutsideDirectory() throws {
     let configuration = try configuration(["**", "vendor"], in: "/work/project")

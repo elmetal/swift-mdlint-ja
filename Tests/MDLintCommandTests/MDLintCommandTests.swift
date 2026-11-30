@@ -18,7 +18,13 @@ private struct CommandResult {
   var stderr: String
 }
 
-private func runMDLint(_ arguments: [String], in directory: URL) throws -> CommandResult {
+/// Runs the built command.
+///
+/// - Parameter input: The bytes to pass on standard input. The tests keep
+///   them far below the size of a pipe buffer, so they are written in one go.
+private func runMDLint(_ arguments: [String], in directory: URL, input: Data? = nil) throws
+  -> CommandResult
+{
   let process = Process()
   process.executableURL = productsDirectory.appendingPathComponent("mdlint-ja")
   process.arguments = arguments
@@ -27,7 +33,13 @@ private func runMDLint(_ arguments: [String], in directory: URL) throws -> Comma
   let err = Pipe()
   process.standardOutput = out
   process.standardError = err
+  let stdin = input.map { _ in Pipe() }
+  if let stdin { process.standardInput = stdin }
   try process.run()
+  if let stdin, let input {
+    stdin.fileHandleForWriting.write(input)
+    try stdin.fileHandleForWriting.close()
+  }
   let stdout = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
   let stderr = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
   process.waitUntilExit()
@@ -37,6 +49,7 @@ private func runMDLint(_ arguments: [String], in directory: URL) throws -> Comma
 private func makeTree(_ files: [String: String]) throws -> URL {
   let root = FileManager.default.temporaryDirectory
     .appendingPathComponent("mdlint-ja-tests-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   for (path, content) in files {
     let url = root.appendingPathComponent(path)
     try FileManager.default.createDirectory(
@@ -221,12 +234,12 @@ struct MDLintCommandTests {
     let root = try makeTree(["s.md": "これはテストです.\n"])
     defer { try? FileManager.default.removeItem(at: root) }
 
-    let result = try runMDLint(["--format", "json", "s.md"], in: root)
+    let result = try runMDLint(["--format", "xml", "s.md"], in: root)
 
     #expect(result.status == 64)
     #expect(result.stdout.isEmpty)
     #expect(result.stderr.contains("--format"))
-    #expect(result.stderr.contains("json"))
+    #expect(result.stderr.contains("xml"))
   }
 
   // MARK: Configuration file
@@ -700,5 +713,438 @@ struct MDLintCommandExcludeTests {
     defer { try? FileManager.default.removeItem(at: root) }
 
     #expect(reportedFiles(try runMDLint([], in: root), under: root) == ["a.md"])
+  }
+}
+
+// MARK: - JSON output
+
+/// The shape that `--format json` promises.
+private struct JSONOutput: Decodable {
+  struct Entry: Decodable {
+    struct Fix: Decodable, Equatable {
+      var description: String
+      var line: Int
+      var column: Int
+      var endLine: Int
+      var endColumn: Int
+      var replacement: String
+    }
+
+    var file: String
+    var line: Int
+    var column: Int
+    var rule: String
+    var severity: String
+    var message: String
+    var fix: Fix?
+  }
+
+  var diagnostics: [Entry]
+
+  init(_ result: CommandResult) throws {
+    self = try JSONDecoder().decode(JSONOutput.self, from: Data(result.stdout.utf8))
+  }
+}
+
+@Suite("mdlint-ja command: JSON output")
+struct MDLintCommandJSONTests {
+  @Test("prints the diagnostics as one JSON object")
+  func printsDiagnosticsAsJSON() throws {
+    let root = try makeTree(["docs/a.md": "本文です。\n\n終わりです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "docs"], in: root)
+    let entry = try #require(try JSONOutput(result).diagnostics.first)
+
+    #expect(result.status == 0)
+    #expect(result.stderr.isEmpty)
+    #expect(result.stdout.hasSuffix("}\n"))
+    #expect(try JSONOutput(result).diagnostics.count == 1)
+    #expect(entry.file.hasPrefix("/"))
+    #expect(entry.file.hasSuffix("/docs/a.md"))
+    #expect(entry.line == 3)
+    #expect(entry.column == 6)
+    #expect(entry.rule == "ja.period.prefer-fullwidth")
+    #expect(entry.severity == "warning")
+    #expect(entry.message.contains("。"))
+    let fix = try #require(entry.fix)
+    #expect(fix.line == 3)
+    #expect(fix.column == 6)
+    #expect(fix.endLine == 3)
+    #expect(fix.endColumn == 7)
+    #expect(fix.replacement == "。")
+    #expect(!fix.description.isEmpty)
+  }
+
+  @Test("uses exactly the documented keys")
+  func usesTheDocumentedKeys() throws {
+    let root = try makeTree(["a.md": "終わりです.\n\n一つ、二つ、三つ、四つ、五つです。\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "a.md"], in: root)
+    let object = try #require(
+      try JSONSerialization.jsonObject(with: Data(result.stdout.utf8)) as? [String: Any])
+    let entries = try #require(object["diagnostics"] as? [[String: Any]])
+
+    #expect(Set(object.keys) == ["diagnostics"])
+    #expect(entries.count == 2)
+    // The period can be fixed, the number of commas cannot.
+    #expect(
+      Set(entries[0].keys) == ["file", "line", "column", "rule", "severity", "message", "fix"])
+    #expect(Set(entries[1].keys) == ["file", "line", "column", "rule", "severity", "message"])
+    #expect(entries[1]["rule"] as? String == "ja.comma.max-count")
+    let fix = try #require(entries[0]["fix"] as? [String: Any])
+    #expect(
+      Set(fix.keys) == ["description", "line", "column", "endLine", "endColumn", "replacement"])
+  }
+
+  @Test("prints an empty list when there is nothing to report")
+  func printsEmptyListForCleanRun() throws {
+    let root = try makeTree(["clean.md": "これはテストです。\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "--strict", "clean.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.isEmpty)
+    #expect(!result.stdout.contains("No rule violations"))
+    #expect(result.status == 0)
+  }
+
+  @Test("orders the diagnostics by file, line, and column")
+  func ordersDiagnostics() throws {
+    let root = try makeTree([
+      "b.md": "終わりです.\n", "a.md": "一行目です.\n\nこれは Test です.\n",
+    ])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let entries = try JSONOutput(try runMDLint(["--format", "json", "b.md", "a.md"], in: root))
+      .diagnostics
+    let positions = entries.map {
+      "\(URL(fileURLWithPath: $0.file).lastPathComponent):\($0.line):\($0.column)"
+    }
+
+    #expect(positions == ["a.md:1:6", "a.md:3:4", "a.md:3:9", "a.md:3:12", "b.md:1:6"])
+  }
+
+  @Test("reports the severity from the configuration file")
+  func reportsConfiguredSeverity() throws {
+    let root = try makeTree([
+      ".mdlint.json": "{\"rules\": {\"ja.period.prefer-fullwidth\": {\"severity\": \"error\"}}}",
+      "a.md": "終わりです.\n",
+    ])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let entries = try JSONOutput(try runMDLint(["--format", "json"], in: root)).diagnostics
+
+    #expect(entries.map(\.severity) == ["error"])
+  }
+
+  @Test("keeps standard output parseable when a path is missing or a file is skipped")
+  func keepsOutputParseableWithWarnings() throws {
+    let root = try makeTree(["a.md": "終わりです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data([0xFF, 0xFE, 0xFD]).write(to: root.appendingPathComponent("binary.md"))
+
+    let result = try runMDLint(["--format", "json", "typo.md", "a.md", "binary.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.map(\.rule) == ["ja.period.prefer-fullwidth"])
+    #expect(result.stderr.contains("error: typo.md: no such file or directory"))
+    #expect(result.stderr.contains("could not be read as UTF-8"))
+    #expect(result.status == 1)
+  }
+
+  @Test("prints an empty list and fails when every path is missing")
+  func printsEmptyListWhenEveryPathIsMissing() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "typo.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.isEmpty)
+    #expect(result.status == 1)
+  }
+
+  @Test("exits with 2 under --strict, as the other formats do")
+  func keepsStrictExitCode() throws {
+    let root = try makeTree(["a.md": "終わりです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "--strict", "a.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.count == 1)
+    #expect(result.status == 2)
+  }
+
+  @Test("reports what is left after --fix")
+  func reportsRemainingDiagnosticsAfterFix() throws {
+    let root = try makeTree(["a.md": "終わりです.\n\n一つ、二つ、三つ、四つ、五つです。\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", "json", "--fix", "a.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.map(\.rule) == ["ja.comma.max-count"])
+    #expect(
+      try String(contentsOf: root.appendingPathComponent("a.md"), encoding: .utf8)
+        == "終わりです。\n\n一つ、二つ、三つ、四つ、五つです。\n")
+  }
+
+  @Test("accepts the format name in any case", arguments: ["json", "JSON", "Json"])
+  func acceptsFormatNameInAnyCase(format: String) throws {
+    let root = try makeTree(["a.md": "終わりです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(["--format", format, "a.md"], in: root)
+
+    #expect(try JSONOutput(result).diagnostics.count == 1)
+  }
+}
+
+// MARK: - Standard input
+
+@Suite("mdlint-ja command: standard input")
+struct MDLintCommandStandardInputTests {
+  /// One violation that `--fix` removes and one that it cannot.
+  private static let mixed = "終わりです.\n\n一つ、二つ、三つ、四つ、五つです。\n"
+  private static let mixedFixed = "終わりです。\n\n一つ、二つ、三つ、四つ、五つです。\n"
+
+  private func run(_ arguments: [String], in root: URL, input: String) throws -> CommandResult {
+    try runMDLint(arguments, in: root, input: Data(input.utf8))
+  }
+
+  @Test("lints the text from standard input and names it <stdin>")
+  func lintsStandardInput() throws {
+    let root = try makeTree(["a.md": Self.mixed])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let fromFile = try runMDLint(["a.md"], in: root)
+    let result = try run(["--stdin"], in: root, input: Self.mixed)
+
+    let lines = result.stdout.split(separator: "\n")
+    #expect(lines.count == 2)
+    #expect(lines.first?.hasPrefix("[WARNING] <stdin>:1:6 [ja.period.prefer-fullwidth] ") == true)
+    #expect(lines.last?.contains(" <stdin>:3:") == true)
+    #expect(lines.last?.contains("[ja.comma.max-count]") == true)
+    #expect(lines.count == fromFile.stdout.split(separator: "\n").count)
+    #expect(result.stderr.isEmpty)
+    #expect(result.status == 0)
+  }
+
+  @Test(
+    "says that there are no violations for clean or empty input", arguments: ["これはテストです。\n", ""])
+  func reportsCleanInput(input: String) throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(["--stdin", "--strict"], in: root, input: input)
+
+    #expect(result.stdout.contains("No rule violations"))
+    #expect(result.status == 0)
+  }
+
+  @Test("reports the name from --stdin-filename without reading that file")
+  func reportsStandardInputFilename() throws {
+    let root = try makeTree(["docs/a.md": "これはテストです。\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let existing = try run(
+      ["--stdin", "--stdin-filename", "docs/a.md"], in: root, input: Self.mixed)
+    let missing = try run(
+      ["--stdin", "--stdin-filename", "docs/new.md"], in: root, input: Self.mixed)
+
+    #expect(existing.stdout.split(separator: "\n").count == 2)
+    #expect(existing.stdout.contains("/docs/a.md:1:6 [ja.period.prefer-fullwidth]"))
+    #expect(!existing.stdout.contains("<stdin>"))
+    #expect(missing.stdout.contains("/docs/new.md:1:6 [ja.period.prefer-fullwidth]"))
+    #expect(missing.stderr.isEmpty)
+    #expect(missing.status == 0)
+  }
+
+  @Test("lints the input whatever the extension of --stdin-filename is")
+  func lintsWhateverTheExtension() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(["--stdin", "--stdin-filename", "notes.txt"], in: root, input: Self.mixed)
+
+    #expect(result.stdout.split(separator: "\n").count == 2)
+  }
+
+  @Test("exits with 2 under --strict when violations are found")
+  func keepsStrictExitCode() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    #expect(try run(["--stdin", "--strict"], in: root, input: Self.mixed).status == 2)
+  }
+
+  @Test("prints the diagnostics as JSON with --format json")
+  func printsJSON() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let unnamed = try JSONOutput(
+      try run(["--stdin", "--format", "json"], in: root, input: Self.mixed))
+    let named = try JSONOutput(
+      try run(
+        ["--stdin", "--stdin-filename", "a.md", "--format", "json"], in: root, input: Self.mixed))
+
+    #expect(unnamed.diagnostics.map(\.file) == ["<stdin>", "<stdin>"])
+    #expect(
+      unnamed.diagnostics.map(\.rule) == ["ja.period.prefer-fullwidth", "ja.comma.max-count"])
+    #expect(named.diagnostics.allSatisfy { $0.file.hasPrefix("/") && $0.file.hasSuffix("/a.md") })
+  }
+
+  @Test("applies the configuration file found from the current directory")
+  func appliesDiscoveredConfiguration() throws {
+    let root = try makeTree([
+      ".mdlint.json": "{\"rules\": {\"ja.period.prefer-fullwidth\": false}}"
+    ])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let discovered = try run(["--stdin"], in: root, input: Self.mixed)
+    let ignored = try run(["--stdin", "--no-config"], in: root, input: Self.mixed)
+
+    #expect(discovered.stdout.split(separator: "\n").count == 1)
+    #expect(discovered.stdout.contains("[ja.comma.max-count]"))
+    #expect(ignored.stdout.split(separator: "\n").count == 2)
+  }
+
+  // MARK: --fix
+
+  @Test("prints the fixed text to standard output and the rest to standard error with --fix")
+  func printsFixedText() throws {
+    let root = try makeTree(["a.md": "そのままです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(
+      ["--stdin", "--stdin-filename", "a.md", "--fix"], in: root, input: Self.mixed)
+
+    #expect(result.stdout == Self.mixedFixed)
+    let reported = result.stderr.split(separator: "\n")
+    #expect(reported.count == 1)
+    #expect(reported.first?.contains("/a.md:3:") == true)
+    #expect(reported.first?.contains("[ja.comma.max-count]") == true)
+    #expect(result.status == 0)
+    // The file that gives the name is neither read nor rewritten.
+    #expect(
+      try String(contentsOf: root.appendingPathComponent("a.md"), encoding: .utf8)
+        == "そのままです.\n")
+  }
+
+  @Test("prints only the text when --fix leaves nothing to report")
+  func printsOnlyTextWhenEverythingIsFixed() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let fixable = try run(["--stdin", "--fix", "--strict"], in: root, input: "終わりです.\n")
+    let clean = try run(["--stdin", "--fix", "--strict"], in: root, input: "終わりです。\n")
+
+    for result in [fixable, clean] {
+      #expect(result.stdout == "終わりです。\n")
+      #expect(result.stderr.isEmpty)
+      #expect(result.status == 0)
+    }
+  }
+
+  @Test("exits with 2 under --strict when --fix leaves violations")
+  func strictFailsForRemainingViolations() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(["--stdin", "--fix", "--strict"], in: root, input: Self.mixed)
+
+    #expect(result.stdout == Self.mixedFixed)
+    #expect(result.status == 2)
+  }
+
+  @Test("writes the diagnostics of --fix to standard error in the chosen format")
+  func writesRemainingDiagnosticsInChosenFormat() throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(["--stdin", "--fix", "--format", "gha"], in: root, input: Self.mixed)
+
+    #expect(result.stdout == Self.mixedFixed)
+    #expect(result.stderr.hasPrefix("::warning file=<stdin>,line=3,"))
+  }
+
+  @Test(
+    "keeps the bytes that the fixes do not touch",
+    arguments: [
+      ("これは Test です", "これはTestです"),
+      ("一行目です.\r\n二行目です.\r\n", "一行目です。\r\n二行目です。\r\n"),
+      ("", ""),
+      ("```\nこれは Test です.\n```\n", "```\nこれは Test です.\n```\n"),
+    ])
+  func keepsUntouchedBytes(input: String, expected: String) throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(["--stdin", "--fix"], in: root, input: input)
+
+    #expect(Data(result.stdout.utf8) == Data(expected.utf8))
+  }
+
+  // MARK: Excluded names
+
+  @Test("passes the input through when --stdin-filename matches exclude")
+  func passesExcludedInputThrough() throws {
+    let root = try makeTree([".mdlint.json": "{\"exclude\": [\"vendor/**\"]}"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let arguments = ["--stdin", "--stdin-filename", "vendor/v.md", "--strict"]
+    let linted = try run(arguments, in: root, input: Self.mixed)
+    let json = try run(arguments + ["--format", "json"], in: root, input: Self.mixed)
+    let fixed = try run(arguments + ["--fix"], in: root, input: Self.mixed)
+    let other = try run(
+      ["--stdin", "--stdin-filename", "docs/v.md", "--fix"], in: root, input: Self.mixed)
+    let unnamed = try run(["--stdin", "--fix"], in: root, input: Self.mixed)
+
+    #expect(linted.stdout.contains("No rule violations"))
+    #expect(linted.status == 0)
+    #expect(try JSONOutput(json).diagnostics.isEmpty)
+    #expect(fixed.stdout == Self.mixed)
+    #expect(fixed.stderr.isEmpty)
+    #expect(fixed.status == 0)
+    #expect(other.stdout == Self.mixedFixed)
+    #expect(unnamed.stdout == Self.mixedFixed)
+  }
+
+  // MARK: Errors
+
+  @Test(
+    "rejects combinations that have no meaning with a usage error",
+    arguments: [
+      (["--stdin", "a.md"], "--stdin cannot be used together with paths"),
+      (["--stdin-filename", "a.md"], "--stdin-filename requires --stdin"),
+      (["--stdin-filename", "a.md", "a.md"], "--stdin-filename requires --stdin"),
+      (["--stdin", "--stdin-filename", ""], "--stdin-filename cannot be empty"),
+      (["--stdin", "--fix", "--format", "json"], "cannot be used together with --format json"),
+    ])
+  func rejectsMeaninglessCombinations(arguments: [String], message: String) throws {
+    let root = try makeTree(["a.md": "終わりです.\n"])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try run(arguments, in: root, input: "終わりです.\n")
+
+    #expect(result.status == 64)
+    #expect(result.stderr.contains(message))
+    #expect(result.stdout.isEmpty)
+    #expect(
+      try String(contentsOf: root.appendingPathComponent("a.md"), encoding: .utf8)
+        == "終わりです.\n")
+  }
+
+  @Test("fails without output when standard input is not UTF-8", arguments: [[], ["--fix"]])
+  func failsForInvalidUTF8(extraArguments: [String]) throws {
+    let root = try makeTree([:])
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let result = try runMDLint(
+      ["--stdin"] + extraArguments, in: root, input: Data([0xFF, 0xFE, 0xFD]))
+
+    #expect(result.stdout.isEmpty)
+    #expect(result.stderr == "error: standard input could not be read as UTF-8\n")
+    #expect(result.status == 1)
   }
 }
